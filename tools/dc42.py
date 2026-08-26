@@ -27,6 +27,7 @@ TAG_SIZE_NONE = 0
 TAG_SIZE_TWIGGY = 12
 TAG_SIZE_SONY = 12
 TAG_SIZE_PROFILE = 20
+TAG_SIZE_PRIAM = 24
 
 RAW_INTERLEAVED_TAGS_THEN_DATA = 'tdtd'
 RAW_INTERLEAVED_DATA_THEN_TAGS = 'dtdt'
@@ -39,12 +40,14 @@ ENCODING_GCR_400K = 0x00
 ENCODING_GCR_800K = 0x01
 ENCODING_MFM_720K = 0x02
 ENCODING_MFM_1440K = 0x03
+ENCODING_TWIGGY = 0x54
 ENCODING_UNKNOWN = 0x5D
 
 FORMAT_MAC_400K = 0x02
 FORMAT_LISA_400K = 0x12
 FORMAT_MAC_800K = 0x22
 FORMAT_PRODOS_800K = 0x24
+FORMAT_TWIGGY = 0x01
 FORMAT_UNKNOWN = 0x96
 
 FORMAT_MFM_SS_256 = 0x01
@@ -65,13 +68,24 @@ INTERLEAVE_LISAEM_TO_RAW = [0,13,10,7,4,1,14,11,8,5,2,15,12,9,6,3]
 def getUint32(data, i):
 	return (data[i] << 24) | (data[i+1] << 16) | (data[i+2] << 8) | data[i+3]
 
+def getUint24(data, i):
+	return (data[i] << 16) | (data[i+1] << 8) | data[i+2]
+
+def getUint16(data, i):
+	return (data[i] << 8) | data[i+1]
+
 def encodeUint32(v):
 	return bytes(((v >> s) & 0xFF) for s in [24, 16, 8, 0])
 
+def encodeUint24(v):
+	return bytes(((v >> s) & 0xFF) for s in [16, 8, 0])
+
+def encodeUint16(v):
+	return bytes(((v >> s) & 0xFF) for s in [8, 0])
+
 def checksum(data, offset, length, acc=0):
 	while length > 0:
-		acc += data[offset] << 8
-		acc += data[offset + 1]
+		acc += (data[offset] << 8) | data[offset + 1]
 		acc = ((acc >> 1) & 0x7FFFFFFF) | ((acc & 1) << 31)
 		offset += 2
 		length -= 2
@@ -150,6 +164,70 @@ class DC42:
 				f.write(sector)
 			for tag in self.tags:
 				f.write(tag)
+
+	def readBLU(self, path, sectorSize=512):
+		with open(path, 'rb') as f:
+			# Read and check header
+			header = f.read(sectorSize)
+			sectorCount = getUint24(header, 0x12)
+			if sectorCount < 1:
+				raise ValueError('Not a BLU image')
+			sectorAndTagSize = getUint16(header, 0x15)
+			if sectorAndTagSize < sectorSize:
+				raise ValueError('Not a BLU image')
+			tagSize = sectorAndTagSize - sectorSize
+			if tagSize > sectorSize:
+				raise ValueError('Not a BLU image')
+			f.read(tagSize)
+			# Read data
+			sectors = []
+			tags = []
+			for i in range(sectorCount):
+				sectors.append(f.read(sectorSize))
+				tags.append(f.read(tagSize))
+			# Initialize object
+			self.sectorCount = sectorCount
+			self.sectorSize = sectorSize
+			self.tagSize = tagSize
+			self.sectors = sectors
+			self.tags = tags
+			self.update(withChecksum=True)
+
+	def writeBLU(self, path, deviceName=None, deviceType=None):
+		if deviceName is None:
+			if self.sectorCount == 142460:
+				deviceName = 'PRIAMDTATOWER'
+			elif self.sectorCount == 19456:
+				deviceName = 'PROFILE 10'
+			elif self.sectorCount == 9728:
+				deviceName = 'PROFILE'
+			else:
+				deviceName = 'UNKNOWN'
+		if deviceType is None:
+			if deviceName.upper().startswith('PRIAM'):
+				deviceType = 0x00FF00
+			elif deviceName.upper().startswith('WIDGET'):
+				deviceType = 0x000100
+			else:
+				deviceType = 0x000000
+		nameBytes = deviceName.encode('MacRoman')
+		nameLength = min(len(nameBytes), 13)
+		namePadding = b' ' * (13 - nameLength)
+		tagBytes = b'RebeccaRGB/mooftools'
+		tagLength = min(len(tagBytes), self.tagSize)
+		tagPadding = b' ' * (self.tagSize - tagLength)
+		header = nameBytes[0:nameLength] + namePadding
+		header += encodeUint24(deviceType) + b'\x00\x00'
+		header += encodeUint24(self.sectorCount)
+		header += encodeUint16(self.sectorSize + self.tagSize)
+		header += b'\x00' * (self.sectorSize - 0x17)
+		header += tagBytes[0:tagLength] + tagPadding
+		assert len(header) == self.sectorSize + self.tagSize
+		with open(path, 'wb') as f:
+			f.write(header)
+			for i in range(self.sectorCount):
+				f.write(self.sectors[i])
+				f.write(self.tags[i])
 
 	def readRaw(self, path, order='tdtd', sectorSize=512, tagSize=0):
 		# Calculate sizes
@@ -372,6 +450,8 @@ class DC42:
 			return 0x02 # MFM CAV DS DD (720K)
 		if len(self.sectors) == 2880:
 			return 0x03 # MFM CAV DS HD (1440K)
+		if len(self.sectors) == 1702:
+			return 0x54 # Twiggy
 		return 0x5D
 
 	def guessFormat(self):
@@ -387,6 +467,9 @@ class DC42:
 		if len(self.sectors) == 2880:
 			# 0x22 => Double-Sided MFM with 512 Byte Sectors
 			return 0x22
+		if len(self.sectors) == 1702:
+			# 0x01 => Twiggy
+			return 0x01
 		return 0x96
 
 	def interleave(self, offsets):
@@ -444,7 +527,7 @@ def printOptions():
 	print('  -v, --verify')
 	print('      Print and verify DiskCopy 4.2 checksum.')
 	print('  -x, --convert')
-	print('      Convert between DiskCopy 4.2 and raw image formats.')
+	print('      Convert between disk image formats.')
 	print('  -c, --create <sector-count>')
 	print('      Create a new image with <sector-count> blank sectors.')
 	print('  -r, --read-format <format>')
@@ -459,6 +542,12 @@ def printOptions():
 	print('      Interleave sectors before writing. Default: none')
 	print('  -w, --write-format <format>')
 	print('      Specify format of output files. Default: dc42')
+	print('  -N, --blu-device-name <name>')
+	print('      Specify device name for writing BLU images. Known values:')
+	print('      "PROFILE", "PROFILE 10", "WIDGET-10", "PRIAMDTATOWER"')
+	print('  -T, --blu-device-type <hex>')
+	print('      Specify device type for writing BLU images. Known values:')
+	print('      ProFile: 000000; Widget: 000100; Priam: 00FF00')
 	print('  -o, --output <spec>')
 	print('      Specify output directory, file path, or file name. Plain file names')
 	print('      will be treated as relative to the parent directory of the input file;')
@@ -469,6 +558,7 @@ def printOptions():
 	print('')
 	print('Formats:')
 	print('  dc42        DiskCopy 4.2')
+	print('  blu         BLU (Basic Lisa Utility) 0.90')
 	print('  lisaem      ProFile images used by the LisaEm emulator; equivalent')
 	print('              to `-r dc42 -s 512 -t 20 -d lisaem` when reading')
 	print('              or `-w dc42 -s 512 -t 20 -e lisaem` when writing.')
@@ -503,11 +593,15 @@ def printOptions():
 	print('  1702        Twiggy (851K)')
 	print('  9728        ProFile 5M (4864K; 4.75MiB)')
 	print('  19456       ProFile 10M (9728K; 9.5MiB)')
+	print('  19456       Widget 10M (9728K; 9.5MiB)')
+	print('  38912       Widget 20M (19456K; 19MiB)')
+	print('  142460      Priam DataTower (71230K; 69.56MiB)')
 	print('')
 	print('Tag Size:')
 	print('  0           None')
 	print('  12          Twiggy, Sony')
-	print('  20          ProFile')
+	print('  20          ProFile, Widget')
+	print('  24          Priam DataTower')
 	print('')
 	print('Interleave:')
 	print('  none        No interleave.')
@@ -551,6 +645,8 @@ def main():
 	readInterleave = None
 	writeInterleave = None
 	writeFormat = 'dc42'
+	bluDeviceName = None
+	bluDeviceType = None
 	outputDirectory = None
 	outputFileName = None
 	dryRun = False
@@ -564,6 +660,8 @@ def main():
 		d = DC42()
 		if readFormat == 'dc42':
 			d.read(path, rawSectorSize)
+		elif readFormat == 'blu':
+			d.readBLU(path, rawSectorSize)
 		else:
 			d.readRaw(path, readFormat, rawSectorSize, rawTagSize)
 		if readInterleave:
@@ -587,6 +685,12 @@ def main():
 			else:
 				d.write(path)
 				print('\tWrote DiskCopy 4.2 image to %s' % path)
+		elif writeFormat == 'blu':
+			if dryRun:
+				print('\tWould have written BLU 0.90 image to %s' % path)
+			else:
+				d.writeBLU(path, bluDeviceName, bluDeviceType)
+				print('\tWrote BLU 0.90 image to %s' % path)
 		else:
 			if dryRun:
 				print('\tWould have written raw image to %s' % path)
@@ -719,6 +823,22 @@ def main():
 					rawSectorSize = 512
 					rawTagSize = 20
 					writeInterleave = None
+			elif arg in ['-N', '--blu-device-name'] and args:
+				arg = args.pop(0)
+				bluDeviceName = arg if arg and arg != 'none' else None
+			elif arg in ['-T', '--blu-device-type'] and args:
+				arg = args.pop(0)
+				if arg and arg != 'none':
+					try:
+						arg = int(arg, 16)
+						if arg >= 0 and arg <= 0xFFFFFF:
+							bluDeviceType = arg
+						else:
+							print('Error: Invalid device type: %s' % arg)
+					except ValueError:
+						print('Error: Invalid device type: %s' % arg)
+				else:
+					bluDeviceType = None
 			elif arg in ['-o', '--output'] and args:
 				arg = args.pop(0)
 				if os.path.isdir(arg):
